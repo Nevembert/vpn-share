@@ -14,7 +14,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>VPNShare</AssemblyName>
     <RootNamespace>VPNShare.Desktop</RootNamespace>
-    <Version>2.0.10</Version>
+    <Version>2.0.11</Version>
     <ApplicationIcon>VPNShare.ico</ApplicationIcon>
     <PublishTrimmed>false</PublishTrimmed>
   </PropertyGroup>

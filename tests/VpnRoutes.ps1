@@ -15,3 +15,15 @@ if (Test-FullIpv4Routes @('192.168.0.0/16','10.0.0.0/8','bad','255.255.255.255/3
 if (Test-FullIpv4Routes @('0.0.0.0/1','0.0.0.0/2','128.0.0.0/2')) { throw 'Overlapping partial coverage accepted' }
 if (Test-FullIpv4Routes @()) { throw 'Empty routes accepted' }
 Write-Host 'PASS: full and incomplete IPv4 route coverage'
+
+$ipFn = $ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-VpnIpv4Addresses'},$true)
+if (-not $ipFn) { throw 'VPN address helper missing' }
+. ([scriptblock]::Create($ipFn.Extent.Text))
+$xray = @{name='happ-xray';description='Happ Tunnel'}
+$other = @{name='other';description='Generic Tunnel'}
+$e = Test-VpnIpv4Addresses $xray @('169.254.10.1')
+if (-not $e.manual -or $e.ordinary) { throw 'Xray link-local manual-only policy failed' }
+if ((Test-VpnIpv4Addresses $other @('169.254.10.1')).manual) { throw 'Generic link-local incorrectly accepted' }
+if (-not (Test-VpnIpv4Addresses $other @('10.0.0.2')).ordinary) { throw 'Ordinary VPN IPv4 rejected' }
+if ((Test-VpnIpv4Addresses $xray @()).manual) { throw 'Empty address list accepted' }
+Write-Host 'PASS: Xray link-local manual-only policy'
