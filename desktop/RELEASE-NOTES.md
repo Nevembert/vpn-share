@@ -1,8 +1,8 @@
-# VPN Share 2.0.0 preview 12
+# VPN Share 2.0.0 preview 13
 
-- Diagnose the actual selected VPN adapter, IPv4 addresses, routes and ICS roles directly on the Overview page.
-- Explicit manual-only handling of Happ Xray TUN link-local IPv4 addresses; automatic ICS remains restricted to ordinary IPv4 and full route coverage.
-- Show a warning instead of "no signal" when the selected TUN is Up but routing is not verified.
-- Show the result of every Configure ICS attempt directly below the button.
-- Standalone EXE with embedded icon and all preview 11 fixes retained.
-- Real-device Happ and client IP/DNS/IPv6 verification still required.
+- Wi-Fi and experimental USB-C / USB Ethernet sharing modes in the Windows dashboard.
+- Explicit destination selection, USB RNDIS/NCM detection, upstream guard and manual-only wired ICS setup.
+- USB adapter IP, ICS state, client monitoring and troubleshooting.
+- Separate temporary SteamOS RNDIS helper (VPNShare-DeckUSB.sh) and setup guide (STEAM-DECK-USB.md).
+- Requires DRD and an available USB device controller on Steam Deck; Windows must recognize the Ethernet gadget. No automatic BIOS changes or driver installation.
+- Standalone Windows EXE, no ZIP. Physical Steam Deck / Happ link and VPN egress not yet tested.

@@ -1,0 +1,12 @@
+# VPN Share — Steam Deck USB-C reverse tethering (experimental)
+
+Windows 11 x64 + SteamOS. A normal data-capable USB-C cable can be used if the Deck's USB device controller (DRD) is available. The Windows application cannot enable DRD or a gadget remotely on the Deck. The helper is an experimental RNDIS gadget, not a Windows driver installer, and does not guarantee compatibility on every SteamOS/BIOS/Windows revision. It uses standard Linux Ethernet gadget development IDs; do not redistribute as certified USB hardware.
+
+1. On Steam Deck, shut down, hold Volume Up and press Power. In Setup Utility > Advanced > USB Configuration, select DRD (USB Dual Role Device), if present. Record the original setting; restore it if docks or USB peripherals stop working. Boot SteamOS, not Windows on Deck.
+2. In Desktop Mode download VPNShare-DeckUSB.sh from the same GitHub release. Review it. In Konsole in the download directory run `sudo bash VPNShare-DeckUSB.sh start`. This needs an existing sudo password. It creates a temporary RNDIS Ethernet gadget and a temporary DHCP NetworkManager profile. No SteamOS filesystem unlocking or boot service installation. It refuses to overwrite an existing gadget.
+3. Connect the Deck directly to a data-capable USB port on the PC. Unplug/replug if necessary. Check Windows Network Connections for a Remote NDIS or USB Ethernet adapter. If Windows doesn't bind a driver, stop; don't install unknown drivers.
+4. Turn off Windows Mobile Hotspot. Connect Happ in TUN mode. In VPN Share select USB-C, auto-detect or explicitly select the inbound Wi-Fi, Happ TUN, and the new RNDIS adapter. Configure ICS. USB mode is manual only; it refuses a USB adapter that has a default route.
+5. On Deck run `sudo bash VPNShare-DeckUSB.sh connect`. Disconnect Deck Wi-Fi temporarily and check `bash VPNShare-DeckUSB.sh status`, IP, gateway and actual external IP. Verify DNS and IPv6 on the client; IPv6 is disabled on this USB profile. No kill switch is claimed.
+6. Stop with `sudo bash VPNShare-DeckUSB.sh stop` and return Windows sharing to Wi-Fi if desired. The helper removes only its own gadget and temporary profile. Restore the original BIOS setting if needed. If direct USB is unsupported, use a USB-C Ethernet adapter/dock and network cable instead.
+
+CI verifies Bash syntax and Windows logic, not the physical USB link. Root access is needed on SteamOS for configfs. No driver installation, remote shell, or automatic BIOS changes.

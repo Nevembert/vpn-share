@@ -12,11 +12,12 @@ $script:logPath = Join-Path $PSScriptRoot 'vpn-share-web.log'
 $script:icsReadErrors = @()
 $script:configPath = Join-Path $env:LOCALAPPDATA 'VPNShare\selection.json'
 $script:token = [guid]::NewGuid().ToString('N')
-$script:selection = @{ input=''; vpn=''; hotspot='' }
+$script:selection = @{ input=''; vpn=''; hotspot=''; mode='wifi' }
 if (Test-Path $script:configPath) {
   try {
     $saved = Get-Content -LiteralPath $script:configPath -Raw | ConvertFrom-Json
     foreach ($k in @('input','vpn','hotspot')) { if ($saved.$k) { $script:selection[$k] = [string]$saved.$k } }
+    if ($saved.mode -in @('wifi','usb')) { $script:selection.mode = [string]$saved.mode }
   } catch {}
 }
 function Log([string]$message) {
@@ -25,13 +26,30 @@ function Log([string]$message) {
   try { Add-Content -LiteralPath $script:logPath -Value $line -Encoding UTF8 } catch {}
 }
 function GuidText($value) { return ([string]$value).Trim('{}').ToLowerInvariant() }
+function Test-UsbNetworkAdapter([string]$description) {
+  return [bool]($description -match 'RNDIS|Remote NDIS|USB.*(?:Ethernet|GbE|Gigabit|LAN|Network|NCM)|(?:Ethernet|GbE|Gigabit|LAN|Network|NCM).*USB|CDC[- ]NCM')
+}
+function Test-OutputAdapter($adapter,[string]$mode) {
+  if (-not $adapter -or $adapter.vpnCandidate) { return $false }
+  if ($mode -eq 'usb') { return [bool]$adapter.usbCandidate }
+  if ($mode -eq 'wifi') { return [bool]$adapter.hotspotCandidate }
+  return $false
+}
+function Test-UsbDownstream($adapter) {
+  if (-not (Test-OutputAdapter $adapter 'usb') -or $adapter.status -ne 'Up') { return $false }
+  $defaults = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop |
+    Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and $_.DestinationPrefix -eq '0.0.0.0/0' })
+  return ($defaults.Count -eq 0)
+}
 function Adapters {
   return @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object InterfaceGuid | ForEach-Object {
+    $usb = Test-UsbNetworkAdapter ([string]$_.InterfaceDescription)
     [pscustomobject]@{
       id = (GuidText $_.InterfaceGuid); name = [string]$_.Name
       description = [string]$_.InterfaceDescription
       status = [string]$_.Status; ifIndex = [int]$_.ifIndex
-      vpnCandidate = [bool](($_.Name + ' ' + $_.InterfaceDescription) -match 'tun|tap|vpn|wintun|wireguard|happ|hub|sockstunnel|openvpn|amnezia|hiddify')
+      vpnCandidate = [bool](-not $usb -and (($_.Name + ' ' + $_.InterfaceDescription) -match 'tun|tap|vpn|wintun|wireguard|happ|hub|sockstunnel|openvpn|amnezia|hiddify'))
+      usbCandidate = $usb
       hotspotCandidate = [bool]($_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter')
     }
   })
@@ -153,7 +171,8 @@ function TrafficSample($adapter) {
     }
   } catch { return @{rxMbps=$null;txMbps=$null;available=$false;label='Adapter counters unavailable'} }
 }
-function AutoSuggest($all) {
+function AutoSuggest($all,[string]$mode='wifi') {
+  if ($mode -notin @('wifi','usb')) { throw 'Unknown sharing mode.' }
   $routes = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object DestinationPrefix -eq '0.0.0.0/0' | Sort-Object RouteMetric)
   $internet = $null
@@ -163,15 +182,16 @@ function AutoSuggest($all) {
   }
   $vpnCandidates = @($all | Where-Object { $_.vpnCandidate -and $_.status -eq 'Up' -and (RoutesOn $_) })
   if ($vpnCandidates.Count -eq 0) { $vpnCandidates = @($all | Where-Object { $_.vpnCandidate -and (VpnRouteEvidence $_).ready }) }
-  $hotspotCandidates = @($all | Where-Object { $_.hotspotCandidate -and $_.status -eq 'Up' })
+  $hotspotCandidates = @($all | Where-Object { (Test-OutputAdapter $_ $mode) -and $_.status -eq 'Up' -and $_.id -ne $internet.id })
+  if ($mode -eq 'usb') { $hotspotCandidates = @($hotspotCandidates | Where-Object { Test-UsbDownstream $_ }) }
   $proposal = @{input='';vpn='';hotspot='';ambiguous=@()}
   if (-not $internet) {
-    $physical = @($all | Where-Object { $_.status -eq 'Up' -and -not $_.vpnCandidate -and -not $_.hotspotCandidate -and (IncomingReady $_) })
+    $physical = @($all | Where-Object { $_.status -eq 'Up' -and -not $_.vpnCandidate -and -not $_.hotspotCandidate -and -not ($mode -eq 'usb' -and $_.usbCandidate) -and (IncomingReady $_) })
     if ($physical.Count -eq 1) { $internet=$physical[0] }
   }
   if ($internet) { $proposal.input=$internet.id } else { $proposal.ambiguous+= 'Incoming internet adapter not determined.' }
   if ($vpnCandidates.Count -eq 1) { $proposal.vpn=$vpnCandidates[0].id } else { $proposal.ambiguous+= 'VPN adapter: zero or multiple candidates.' }
-  if ($hotspotCandidates.Count -eq 1) { $proposal.hotspot=$hotspotCandidates[0].id } else { $proposal.ambiguous+= 'Hotspot adapter: zero or multiple candidates.' }
+  if ($hotspotCandidates.Count -eq 1) { $proposal.hotspot=$hotspotCandidates[0].id } else { $proposal.ambiguous+= $(if ($mode -eq 'usb') {'USB Ethernet: не найден единственный активный получатель. Подключите Deck и проверьте RNDIS/NCM.'} else {'Hotspot adapter: zero or multiple candidates.'}) }
   return $proposal
 }
 
@@ -205,7 +225,7 @@ function CachedPublicIp {
 function HotspotAddress {
   $all = @(Adapters)
   $c = Chosen $all 'hotspot'
-  if (-not $c -or $c.status -ne 'Up') { return $null }
+  if (-not (Test-OutputAdapter $c $script:selection.mode) -or $c.status -ne 'Up') { return $null }
   $addresses = @(Get-NetIPAddress -InterfaceIndex $c.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -match '^192\.168\.' -or $_.IPAddress -match '^10\.' -or $_.IPAddress -match '^172\.(1[6-9]|2[0-9]|3[01])\.' })
   if ($addresses.Count -eq 0) { return $null }
@@ -246,7 +266,7 @@ function ClientResponse($context) {
 }
 function StartClientListener {
   $ip = HotspotAddress
-  if (-not $ip) { throw 'Hotspot IPv4 address not found. Enable hotspot and select Wi-Fi Direct.' }
+  if (-not $ip) { throw 'IPv4 получателя не найден. Подключите USB Ethernet или включите Wi-Fi хот-спот и настройте ICS.' }
   if ($script:clientListener) {
     if ($script:clientIp -eq $ip) { return ('http://'+$ip+':18782/') }
     try { $script:clientListener.Stop(); $script:clientListener.Close() } catch {}
@@ -305,7 +325,7 @@ function ClientTrafficSnapshot($hotspot) {
       try { $snapshot = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
     if ([string]$snapshot.adapterId -ne [string]$hotspot.id) {
-      return @{status='waiting';detail='Ожидание мониторинга выбранного адаптера Wi-Fi Direct.';clients=@()}
+      return @{status='waiting';detail='Ожидание мониторинга выбранного адаптера раздачи.';clients=@()}
     }
     $age = ([datetime]::UtcNow - ([datetime]$snapshot.sampledAtUtc).ToUniversalTime()).TotalSeconds
     if ($age -lt -5 -or $age -gt 8) {
@@ -330,7 +350,15 @@ function DiagnoseNetwork($a,$b,$c,[bool]$internet,[bool]$vpn,[bool]$hotspot,[boo
     $ev = VpnRouteEvidence $b
     $items += @{code='VPN-202';severity=$(if($ev.ready){'warning'}else{'error'});title=$(if($ev.ready){'VPN TUN активен, полный IPv4-маршрут не подтверждён'}else{'VPN-адаптер или IPv4 недоступен'});location=('VPN TUN: '+$b.name);evidence=('Состояние: '+$b.status+'; IPv4: '+($ev.addresses -join ', ')+'; ручная настройка допустима: '+$ev.ready+'; маршруты: '+($ev.prefixes -join ', ')+'; '+$ev.error);cause='VPN может использовать нестандартную маршрутизацию, либо туннель не готов. Это не доказательство сбоя Happ.';steps=@('Проверьте подключение в Happ/VPN-клиенте и режим TUN.','При активном TUN с IPv4 можно вручную настроить ICS после отдельного предупреждения.','Проверьте внешний IP, DNS и IPv6 непосредственно на клиенте.');verification='Полное покрытие IPv4 подтверждено маршрутами либо передача проверена на клиенте; авто-ICS требует подтверждённых маршрутов.'}
   }
-  if (-not $c) {
+  if ($script:selection.mode -eq 'usb') {
+    if (-not (Test-OutputAdapter $c 'usb')) {
+      $items += @{code='USB-301';severity='error';title='USB Ethernet не выбран';location='USB-C / RNDIS или NCM / Windows';evidence='Нет выбранного совместимого USB-сетевого адаптера.';cause='Steam Deck ещё не выставляет USB Ethernet, кабель без данных или драйвер отсутствует.';steps=@('На Steam Deck включите DRD в BIOS и запустите помощник VPNShare-DeckUSB.sh.','Подключите кабель передачи данных.','В Windows проверьте появление RNDIS/NCM и выберите адаптер в USB-режиме.');verification='USB-адаптер появился в Windows и имеет состояние Up.'}
+    } elseif (-not $hotspot) {
+      $items += @{code='USB-302';severity='error';title='USB Ethernet неактивен';location=$c.name;evidence=('Состояние: '+$c.status);cause='Кабель отключён, USB-режим не запущен или драйвер не работает.';steps=@('Проверьте кабель и состояние помощника на Deck.','Переподключите USB и обновите список.');verification='USB-сетевой интерфейс Up.'}
+    } elseif (-not (IncomingReady $c)) {
+      $items += @{code='USB-303';severity='warning';title='USB Ethernet без рабочего IPv4';location=$c.name;evidence='Не найден пригодный локальный IPv4.';cause='ICS ещё не настроен или Windows не назначила адрес.';steps=@('Выключите мобильный хот-спот Windows.','Выберите Happ и USB Ethernet; нажмите «Настроить ICS».','После назначения адреса обновите DHCP на Deck.');verification='У USB-адаптера есть IPv4, клиент получил адрес и шлюз.'}
+    }
+  } elseif (-not $c) {
     $items += @{code='WIFI-301';severity='error';title='Wi-Fi Direct не выбран';location='Выбор интерфейсов / Wi-Fi Direct';evidence='Не выбран адаптер точки доступа.';cause='Мобильный хот-спот выключен либо его виртуальный адаптер пересоздан.';steps=@('Включите «Мобильный хот-спот» в параметрах Windows.','Найдите активный Microsoft Wi-Fi Direct и сохраните выбор.','Обновите диагностику.');verification='Wi-Fi Direct выбран и Up.'}
   } elseif (-not $hotspot) {
     $items += @{code='WIFI-302';severity='error';title='Wi-Fi Direct неактивен';location=('Wi-Fi Direct: '+$c.name);evidence=('Состояние адаптера: '+$c.status);cause='Точка доступа отключена, Wi-Fi выключен или Windows пересоздала адаптер.';steps=@('Включите Wi-Fi и мобильный хот-спот Windows.','Если адаптер изменился, выберите новый Wi-Fi Direct.','Обновите статус.');verification='Wi-Fi Direct Up.'}
@@ -340,13 +368,13 @@ function DiagnoseNetwork($a,$b,$c,[bool]$internet,[bool]$vpn,[bool]$hotspot,[boo
   }
   if ($b -and $hotspot -and -not $ics -and -not @($script:icsReadErrors).Count) {
     $foreign = @($roles | Where-Object { $_.shared -and $_.id -notin @($b.id,$c.id) })
-    $items += @{code='ICS-401';severity='error';title='Общий доступ ICS не соответствует VPN → Wi-Fi Direct';location='Windows Internet Connection Sharing (HNetCfg.HNetShare)';evidence='Нет пары: VPN как public ICS и Wi-Fi Direct как private ICS.';cause=$(if($foreign.Count){'Есть другие активные назначения ICS; автоматически менять их опасно.'}else{'ICS выключен либо назначен на другие интерфейсы.'});steps=@('Проверьте выбранные VPN TUN и Wi-Fi Direct.','Откройте «Сетевые подключения» → свойства VPN → «Доступ».',$(if($foreign.Count){'Сначала проверьте существующие назначения ICS вручную; не перезаписывайте чужую раздачу.'}else{'При необходимости нажмите «Настроить ICS» после проверки адаптеров.'}));verification='VPN имеет роль public ICS, Wi-Fi Direct — private ICS.'}
+    $items += @{code='ICS-401';severity='error';title='Общий доступ ICS не соответствует VPN → выбранный получатель';location='Windows Internet Connection Sharing (HNetCfg.HNetShare)';evidence='Нет пары: VPN как public ICS и выбранный адаптер как private ICS.';cause=$(if($foreign.Count){'Есть другие активные назначения ICS; автоматически менять их опасно.'}else{'ICS выключен либо назначен на другие интерфейсы.'});steps=@('Проверьте выбранные VPN TUN и адаптер раздачи.','Откройте «Сетевые подключения» → свойства VPN → «Доступ».',$(if($foreign.Count){'Сначала проверьте существующие назначения ICS вручную; не перезаписывайте чужую раздачу.'}else{'При необходимости нажмите «Настроить ICS» после проверки адаптеров.'}));verification='VPN имеет роль public ICS, получатель — private ICS.'}
   }
   if ($hotspot -and @($neighbors).Count -eq 0) {
-    $items += @{code='CLIENT-501';severity='info';title='Клиенты пока не обнаружены';location='IPv4-таблица соседей Wi-Fi Direct';evidence='В таблице соседей нет подходящих IPv4-записей.';cause='Устройства не подключены, не обменивались IPv4 или запись устарела. Это не доказательство отсутствия клиентов.';steps=@('Подключите Quest к точке доступа.','Откройте страницу в браузере Quest для создания IPv4-трафика.','Обновите панель.');verification='IP клиента появился в списке наблюдаемых устройств.'}
+    $items += @{code='CLIENT-501';severity='info';title='Клиенты пока не обнаружены';location='IPv4-таблица соседей адаптера раздачи';evidence='В таблице соседей нет подходящих IPv4-записей.';cause='Устройства не подключены, не обменивались IPv4 или запись устарела. Это не доказательство отсутствия клиентов.';steps=@('Подключите клиент к выбранной сети раздачи.','Откройте страницу в браузере клиента для создания IPv4-трафика.','Обновите панель.');verification='IP клиента появился в списке наблюдаемых устройств.'}
   }
   if ($hotspot -and $clientTraffic.status -notin @('capturing')) {
-    $items += @{code='MON-601';severity='warning';title='Индивидуальная скорость недоступна';location='Мониторинг пакетов Windows / Wi-Fi Direct';evidence=('Статус: '+$clientTraffic.status+'. '+$clientTraffic.detail);cause='Монитор пакетов не запущен, выбрал другой адаптер или данные устарели. Точная причина пока не подтверждена.';steps=@('Убедитесь, что запущен Windows EXE VPN Share от администратора.','Проверьте выбранный Wi-Fi Direct и создайте трафик с Quest.','Откройте вкладку «Диагностика» и проверьте журнал монитора.');verification='Статус capturing и при активном IPv4-трафике обновляются счётчики клиента.'}
+    $items += @{code='MON-601';severity='warning';title='Индивидуальная скорость недоступна';location='Мониторинг пакетов Windows / адаптер раздачи';evidence=('Статус: '+$clientTraffic.status+'. '+$clientTraffic.detail);cause='Монитор пакетов не запущен, выбрал другой адаптер или данные устарели. Точная причина пока не подтверждена.';steps=@('Убедитесь, что запущен Windows EXE VPN Share от администратора.','Проверьте выбранный адаптер и создайте трафик с клиента.','Откройте вкладку «Диагностика» и проверьте журнал монитора.');verification='Статус capturing и при активном IPv4-трафике обновляются счётчики клиента.'}
   }
   if ($script:autoRepairFailures -gt 0) {
     $items += @{code='ICS-402';severity='warning';title='Ошибки автоматического восстановления ICS';location='Автовосстановление ICS';evidence=('Ошибок подряд: '+$script:autoRepairFailures+'. '+$script:autoRepairNote);cause='Windows отклонила изменение ICS либо условия восстановления не выполнены.';steps=@('Проверьте выбранные адаптеры и состояние VPN/хот-спота.','Посмотрите подробности в журнале диагностики.','Если проблема сохраняется, выключите автовосстановление и настройте ICS вручную.');verification='ICS корректен, счётчик ошибок сброшен.'}
@@ -358,14 +386,14 @@ function BuildStatus {
   $a = Chosen $all 'input'; $b = Chosen $all 'vpn'; $c = Chosen $all 'hotspot'
   $roles = @(Roles -Tolerant)
   $ics = $false
-  if ($b -and $c) {
+  if ($b -and (Test-OutputAdapter $c $script:selection.mode)) {
     $ics = (@($roles | Where-Object { $_.id -eq $b.id -and $_.shared -and $_.kind -eq 0 }).Count -gt 0) -and
            (@($roles | Where-Object { $_.id -eq $c.id -and $_.shared -and $_.kind -eq 1 }).Count -gt 0)
   }
   $internet = [bool](IncomingReady $a)
   $vpnEvidence = VpnRouteEvidence $b
   $vpn = [bool]$vpnEvidence.full
-  $hotspot = [bool]($c -and $c.status -eq 'Up')
+  $hotspot = [bool]((Test-OutputAdapter $c $script:selection.mode) -and $c.status -eq 'Up')
   $neighbors = @()
   if ($hotspot) {
     $localIPs = @(Get-NetIPAddress -InterfaceIndex $c.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
@@ -385,12 +413,12 @@ function BuildStatus {
   elseif (-not $internet) { $diagnostics += 'Incoming adapter is down or has no usable IPv4 address. This does not prove internet reachability.' }
   if (-not $b) { $diagnostics += 'Choose the VPN TUN adapter.' }
   elseif (-not $vpn) { $diagnostics += $(if ($vpnEvidence.ready) {'VPN TUN активен, но полное покрытие IPv4 маршрутами не подтверждено.'} else {'VPN TUN неактивен или нет пригодного IPv4.'}) }
-  if (-not $c) { $diagnostics += 'Turn on Windows Mobile hotspot, then choose Wi-Fi Direct.' }
-  elseif (-not $hotspot) { $diagnostics += 'Wi-Fi Direct adapter is not Up. Enable Mobile hotspot.' }
-  if ($b -and $c -and -not $ics) { $diagnostics += $(if (@($script:icsReadErrors).Count) {'Состояние ICS не подтверждено из-за ошибок Windows.'} else {'ICS is not mapped from VPN to Wi-Fi Direct.'}) }
+  if (-not (Test-OutputAdapter $c $script:selection.mode)) { $diagnostics += $(if ($script:selection.mode -eq 'usb') {'Подключите USB Ethernet/RNDIS/NCM и выберите получателя.'} else {'Включите мобильный хот-спот и выберите Wi-Fi Direct.'}) }
+  elseif (-not $hotspot) { $diagnostics += 'Выбранный адаптер раздачи не активен (Up).' }
+  if ($b -and $c -and -not $ics) { $diagnostics += $(if (@($script:icsReadErrors).Count) {'Состояние ICS не подтверждено из-за ошибок Windows.'} else {'ICS is not mapped from VPN to selected downstream adapter.'}) }
   if (-not $internet) { $faults += @{code='internet';title='Входящий интернет';action='Проверьте USB-модем или Wi-Fi, затем выберите входящий интерфейс.'} }
   if (-not $vpn) { $faults += @{code='vpn';title='VPN TUN';action='Подключите VPN в режиме TUN и проверьте маршруты.'} }
-  if (-not $hotspot) { $faults += @{code='hotspot';title='Точка доступа';action='Включите мобильный хот-спот Windows, затем обновите интерфейсы.'} }
+  if (-not $hotspot) { $faults += @{code='hotspot';title='Адаптер раздачи';action=$(if ($script:selection.mode -eq 'usb') {'Запустите USB Ethernet на Deck, подключите кабель и обновите интерфейсы.'} else {'Включите мобильный хот-спот Windows, затем обновите интерфейсы.'})} }
   if ($vpn -and $hotspot -and -not $ics) { $faults += @{code='ics';title='Общий доступ ICS';action='Проверьте выбор B и C, затем нажмите «Настроить ICS».'} }
   if ($internet -and $vpn -and $hotspot -and $ics) { $diagnostics += 'Local network configuration looks ready. Verify VPN externally on each client.' }
   $traffic = @{ internet=(TrafficSample $a); vpn=(TrafficSample $b); hotspot=(TrafficSample $c) }
@@ -407,6 +435,7 @@ function BuildStatus {
     clientTraffic = $clientTraffic
     timestamp = (Get-Date).ToString('HH:mm:ss')
     adapters = $all; selection = $script:selection
+    outputAddress = $(if ($c -and $hotspot) { HotspotAddress } else { $null })
     vpnEvidence = $vpnEvidence
     selectedVpn = $(if ($b) { @{name=$b.name; status=$b.status; ifIndex=$b.ifIndex; id=$b.id} } else { $null })
     icsRoles = @($roles | Where-Object shared | ForEach-Object { @{name=$_.name;kind=$_.kind;id=$_.id} })
@@ -429,7 +458,8 @@ function Configure([switch]$AllowUnverifiedVpn) {
   $a = Chosen $all 'input'; $b = Chosen $all 'vpn'; $c = Chosen $all 'hotspot'
   if (-not $a -or -not $b -or -not $c) { throw 'Select all three adapters first.' }
   if (@(@($a.id,$b.id,$c.id) | Select-Object -Unique).Count -ne 3) { throw 'All three adapters must be different.' }
-  if (-not $b.vpnCandidate -or -not $c.hotspotCandidate) { throw 'VPN must be a TUN/TAP adapter and hotspot must be Wi-Fi Direct.' }
+  if (-not $b.vpnCandidate -or -not (Test-OutputAdapter $c $script:selection.mode)) { throw 'VPN must be TUN/TAP; destination must match the selected Wi-Fi or USB Ethernet mode.' }
+  if ($script:selection.mode -eq 'usb' -and -not (Test-UsbDownstream $c)) { throw 'USB Ethernet is inactive or is an internet uplink. Choose the USB adapter connected to the client.' }
   $evidence = VpnRouteEvidence $b
   if (-not $evidence.ready -or $c.status -ne 'Up') { throw 'VPN TUN and hotspot must be Up; VPN needs a usable IPv4 address.' }
   if (-not $evidence.full -and -not $AllowUnverifiedVpn) { throw 'VPN IPv4 route coverage not confirmed. Use explicit manual confirmation; auto-ICS will not change settings.' }
@@ -457,8 +487,8 @@ function Configure([switch]$AllowUnverifiedVpn) {
                (@($check | Where-Object { $_.id -eq $c.id -and $_.shared -and $_.kind -eq 1 }).Count -gt 0))) {
       throw 'Windows did not retain the new ICS configuration.'
     }
-    Log 'ICS configured: VPN -> Wi-Fi Direct'
-    return 'ICS configured: VPN -> Wi-Fi Direct'
+    Log ('ICS configured: '+$b.name+' -> '+$c.name+' ('+$script:selection.mode+')')
+    return ('ICS configured: '+$b.name+' -> '+$c.name)
   } catch {
     $problem = $_.Exception.Message
     Log ('ICS error: ' + $problem)
@@ -486,6 +516,7 @@ $script:autoRepairFailures = 0
 $script:autoRepairNote = $(if ($script:autoRepair) { 'Автозапуск ICS при появлении VPN и хот-спота включён.' } else { 'Автовосстановление выключено.' })
 function AutoRepairTick {
   if (-not $script:autoRepair) { return }
+  if ($script:selection.mode -eq 'usb') { $script:autoRepairNote = 'USB: только ручная настройка ICS в этой Preview.'; return }
   $now = Get-Date
   if (($now - $script:autoRepairLast).TotalSeconds -lt 30) { return }
   $script:autoRepairLast = $now
@@ -530,15 +561,24 @@ function AutoRepairTick {
 }
 function SaveSelection($data) {
   $all = @(Adapters)
-  $next = @{}
+  $mode = [string]$data.mode
+  if (-not $mode) { $mode = $script:selection.mode }
+  if ($mode -notin @('wifi','usb')) { throw 'Unknown sharing mode.' }
+  $next = @{mode=$mode}
   foreach ($key in @('input','vpn','hotspot')) {
     $id = [string]$data.$key
     if ($id -and -not @($all | Where-Object id -eq $id).Count) { throw ('Unknown adapter: ' + $key + '. Refresh interface list.') }
     $next[$key] = $id
   }
+  if ($next.hotspot) {
+    $target = @($all | Where-Object id -eq $next.hotspot)[0]
+    if (-not (Test-OutputAdapter $target $mode)) { throw 'Selected destination does not match the sharing mode.' }
+    if ($next.hotspot -in @($next.input,$next.vpn)) { throw 'Upstream and downstream adapters must differ.' }
+  }
   $folder = Split-Path $script:configPath -Parent
   if (-not (Test-Path $folder)) { [void](New-Item -ItemType Directory -Path $folder -Force) }
   $next | ConvertTo-Json | Set-Content -LiteralPath $script:configPath -Encoding UTF8
+  if ($script:selection.mode -ne $mode) { $script:autoRepair = $false; $script:autoRepairNote = 'Режим раздачи изменён. Автовосстановление выключено.'; StopClientListener }
   $script:selection = $next
   return 'Adapter selection saved.'
 }
@@ -570,8 +610,8 @@ main{max-width:1160px;margin:auto;padding:30px 22px 55px}header{display:flex;jus
 </nav>
 <div class="layout">
 <section class="card wide"><h2>Маршрут подключения</h2><div class="path" id="path"></div><div class="metrics"><div class="metric"><b id="count">—</b><span>Наблюдаемых устройств*</span></div><div class="metric"><b id="ready">—</b><span>Локальных этапов готово</span></div><div class="metric"><b id="time">—</b><span>Последняя проверка</span></div></div><div class="hint">* Число определяется по IPv4-соседям в таблице Windows. Это <b>оценка, а не точное число подключённых клиентов</b>. Последний этап «VPN на устройстве» нельзя подтвердить с ноутбука: проверьте IP, DNS и IPv6 на Quest 3 или другом клиенте.</div></section>
-<section class="card"><h2>Выбор интерфейсов</h2><label for="input">01 · Входящий интернет — USB или Wi-Fi</label><select id="input"></select><label for="vpn">02 · VPN / TUN — источник ICS</label><select id="vpn"></select><label for="hotspot">03 · Wi-Fi Direct — получатель ICS</label><select id="hotspot"></select><div class="buttons"><button id="detect">Найти автоматически</button><button id="save">Сохранить выбор</button><button id="configure" class="primary">Настроить ICS</button><button id="refresh">Обновить</button></div><div class="hint" id="selectionEvidence">Проверка выбранных интерфейсов…</div><div class="hint" id="configureResult" role="status">Результат настройки ICS появится здесь.</div><div class="hint">Кнопка «Настроить ICS» меняет системный общий доступ. Если уже есть другая настройка ICS, приложение попросит подтверждение.</div></section>
-<section class="card wide"><h2>Скорость передачи по трём участкам</h2><div class="metrics" id="speeds"><div class="metric">Загрузка…</div></div><div class="hint">Это текущая нагрузка на сетевые интерфейсы Windows (получено / отправлено, Мбит/с), <b>не</b> максимальная скорость интернета. Входящий канал, VPN и Wi-Fi Direct могут учитывать один и тот же трафик, поэтому значения не складываются. Первая выборка после запуска не содержит скорости.</div></section><section class="card"><h2>Диагностика</h2><div class="buttons"><button id="diagnoseNow">Проверить ошибки</button></div><div id="issueSummary" class="hint">Проверка…</div><div id="issueList"></div><div id="faults"></div><div id="alerts"></div><h2 style="margin-top:24px">Подключённые IP (наблюдаемые)</h2><div id="clients" class="hint">Нет данных</div><label for="clientSelect">Устройство для наблюдения</label><select id="clientSelect"><option value="">Автоматический выбор</option></select><div id="clientActivity" class="hint">Ожидание данных</div><div class="hint">IP и MAC определяются автоматически из таблицы соседей Wi-Fi Direct. Состояние Reachable означает недавнюю сетевую достижимость, <b>не подтверждает передачу трафика</b>. Скорость Wi-Fi Direct выше — общая по адаптеру. Индивидуальная скорость ниже рассчитывается на ПК по захваченным IPv4-пакетам (Windows PktMon или Npcap, без анализа содержимого). Трафик IPv6 и некоторые локальные потоки не учитываются.</div><div class="buttons"><button id="settings">Настройки хот-спота</button><button id="connections">Сетевые подключения</button></div></section>
+<section class="card"><h2>Выбор интерфейсов</h2><label for="input">01 · Входящий интернет — USB или Wi-Fi</label><select id="input"></select><label for="vpn">02 · VPN / TUN — источник ICS</label><select id="vpn"></select><label for="shareMode">03 · Режим раздачи</label><select id="shareMode"><option value="wifi">Wi-Fi · мобильный хот-спот</option><option value="usb">USB-C · проводная сеть (экспериментально)</option></select><div id="usbHelp" class="hint" hidden>Выключите мобильный хот-спот Windows. На Steam Deck нужен DRD и помощник VPNShare-DeckUSB.sh из релиза. Подключите кабель данных, дождитесь RNDIS/NCM, выберите получателя и настройте ICS. USB-режим не создаёт виртуальную USB-сеть на Deck без помощника.</div><label for="hotspot" id="outputLabel">04 · Wi-Fi Direct — получатель ICS</label><select id="hotspot"></select><div class="buttons"><button id="detect">Найти автоматически</button><button id="save">Сохранить выбор</button><button id="configure" class="primary">Настроить ICS</button><button id="refresh">Обновить</button></div><div class="hint" id="selectionEvidence">Проверка выбранных интерфейсов…</div><div class="hint" id="configureResult" role="status">Результат настройки ICS появится здесь.</div><div class="hint">Кнопка «Настроить ICS» меняет системный общий доступ. Если уже есть другая настройка ICS, приложение попросит подтверждение.</div></section>
+<section class="card wide"><h2>Скорость передачи по трём участкам</h2><div class="metrics" id="speeds"><div class="metric">Загрузка…</div></div><div class="hint">Это текущая нагрузка на сетевые интерфейсы Windows (получено / отправлено, Мбит/с), <b>не</b> максимальная скорость интернета. Входящий канал, VPN и Wi-Fi Direct могут учитывать один и тот же трафик, поэтому значения не складываются. Первая выборка после запуска не содержит скорости.</div></section><section class="card"><h2>Диагностика</h2><div class="buttons"><button id="diagnoseNow">Проверить ошибки</button></div><div id="issueSummary" class="hint">Проверка…</div><div id="issueList"></div><div id="faults"></div><div id="alerts"></div><h2 style="margin-top:24px">Подключённые IP (наблюдаемые)</h2><div id="clients" class="hint">Нет данных</div><label for="clientSelect">Устройство для наблюдения</label><select id="clientSelect"><option value="">Автоматический выбор</option></select><div id="clientActivity" class="hint">Ожидание данных</div><div class="hint">IP и MAC определяются автоматически из таблицы соседей выбранного адаптера раздачи. Состояние Reachable означает недавнюю сетевую достижимость, <b>не подтверждает передачу трафика</b>. Скорость раздачи выше — общая по адаптеру. Индивидуальная скорость ниже рассчитывается на ПК по захваченным IPv4-пакетам (Windows PktMon или Npcap, без анализа содержимого). Трафик IPv6 и некоторые локальные потоки не учитываются.</div><div class="buttons"><button id="settings">Настройки хот-спота</button><button id="connections">Сетевые подключения</button></div></section>
 <section class="card wide"><h2>Проверка внешнего IP и устройства</h2><div class="metrics"><div class="metric"><b id="publicIp" style="font-size:20px">—</b><span>Публичный IP ноутбука (по маршруту ОС)</span></div><div class="metric"><b id="clientPageStatus" style="font-size:16px">Выключена</b><span>Страница проверки Quest 3</span></div><div class="metric"><b id="clientPageAddress" style="font-size:14px;word-break:break-word">—</b><span>Адрес страницы на Quest</span></div></div><div class="buttons"><button id="checkIp">Проверить внешний IP</button><button id="enableClient">Включить страницу Quest</button><button id="disableClient">Выключить страницу</button></div><div class="hint">Проверка IP выполняет HTTPS-запрос к api.ipify.org. Страница Quest открывается <b>только после нажатия кнопки</b> на IP хот-спота, порт 18782, и не содержит административных функций. Если Windows Firewall блокирует порт, потребуется отдельное правило только для локального интерфейса хот-спота. Никакие правила автоматически не меняются. Сравнение IP и проверка DNS/IPv6 выполняются вручную.</div></section><section class="card wide"><h2>Сравнение IP ноутбука и клиента</h2><div id="comparison" class="hint">Запустите проверку IP на ноутбуке и в браузере Quest 3.</div><div class="hint">Совпадение IP — только косвенный признак общего выхода. Несовпадение также не всегда означает ошибку (например, разные IPv4/IPv6 маршруты или VPN-политики). Результат клиента считается актуальным только 2 минуты.</div></section><section class="card wide"><h2>Автовосстановление ICS (экспериментально)</h2><div id="autoRepairStatus" class="hint">Выключено</div><div class="buttons"><button id="autoRepairOn">Включить восстановление</button><button id="autoRepairOff">Выключить</button></div><div class="hint">Выключено по умолчанию. Проверка не чаще раза в 30 секунд. Восстановление выполняется только когда VPN и Wi-Fi Direct активны, а сторонние настройки ICS отсутствуют. После трёх ошибок функция отключается. Это не Kill Switch и не защита от утечек; при потере VPN раздача не блокируется.</div></section><section class="card wide"><h2>Фоновая раздача и блокировка экрана</h2><div class="metrics"><div class="metric"><b id="awakeStatus" style="font-size:18px">Выключено</b><span>Предотвращение автоматического сна</span></div><div class="metric"><b style="font-size:18px">Win + L</b><span>Блокировка Windows без завершения работы</span></div><div class="metric"><b style="font-size:18px">Экран можно выключить</b><span>Система остаётся активной</span></div></div><div class="buttons"><button id="awakeOn" class="primary">Включить фоновую раздачу</button><button id="awakeOff">Выключить режим</button></div><div class="hint">При включении Windows получает запрос не переходить в <b>автоматический сон из-за бездействия</b>. Блокировка Win + L продолжит работать. Режим не предотвращает ручной сон, гибернацию, действия при закрытии крышки или принудительный сон по политике питания. Для ноутбука с закрытой крышкой отдельно настройте действие крышки в Windows и обеспечьте охлаждение. Режим действует только пока запущен VPN Share; он не запускает VPN автоматически и не восстанавливает отключённый хот-спот.</div></section><section class="card wide"><h2>Три теста реальной скорости — ручной режим</h2><p>Откройте один и тот же сервис измерения в каждом режиме и внесите результаты. Это не счётчики интерфейсов. Приложение не отключает VPN и не меняет маршруты автоматически.</p><div class="metrics" id="speedTests"></div><div class="buttons"><button id="exportTests">Экспорт результатов CSV</button><button id="clearTests">Сбросить результаты</button></div><div class="hint">1. Без VPN: вручную отключите VPN, если это безопасно, и измерьте на ноутбуке. 2. Через VPN: включите VPN и измерьте на ноутбуке. 3. На Quest: подключитесь к хот-споту, откройте тест в браузере Quest и перенесите значения. Рекомендуемый внешний тест: <a href="https://speed.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare Speed Test</a>. Каждый тест может расходовать значительный объём мобильного трафика. Результаты — ручной ввод, а не автоматическая телеметрия.</div></section><section class="card wide"><h2>История скоростей</h2><p>Последние 5 минут, входящий поток ↓ каждого интерфейса. График строится локально в браузере.</p><div style="overflow:auto"><svg id="history" viewBox="0 0 900 220" style="width:100%;min-width:440px;background:#0a1324;border:1px solid var(--line);border-radius:12px" aria-label="График истории скорости"></svg></div><div class="buttons"><button id="clearHistory">Очистить график</button><button id="exportHistory">Экспорт CSV</button></div><div class="hint">История хранится только в текущей вкладке и не отправляется в облако. При закрытии вкладки она исчезает.</div></section><section class="card wide"><h2>Как включить ICS</h2><ol class="steps"><li>Подключите интернет к ноутбуку по USB или Wi-Fi. Запустите Happ / Hub VPN в режиме <b>TUN</b>.</li><li>Откройте <b>Параметры Windows → Сеть и Интернет → Мобильный хот-спот</b> и включите раздачу по Wi-Fi.</li><li>Выберите выше входящий адаптер, VPN TUN и Microsoft Wi-Fi Direct. Нажмите <b>Сохранить выбор</b>, затем <b>Настроить ICS</b>.</li><li>Если автоматическая настройка не работает: откройте <b>Сетевые подключения</b> → правой кнопкой по VPN TUN → <b>Свойства → Доступ</b> → разрешите общий доступ → выберите <b>Wi-Fi Direct</b> → ОК.</li><li>Подключите Quest 3 к хот-споту и проверьте внешний IP на <a href="https://2ip.ru" target="_blank" rel="noopener">2ip.ru</a>. Дополнительно проверьте DNS и IPv6. Зеленые этапы означают только локальные проверки.</li></ol><div class="hint">Для ручного открытия окна адаптеров: <b>Win + R → ncpa.cpl</b>. Для хот-спота: <b>Win + I → Сеть и Интернет → Мобильный хот-спот</b>.</div><h2 style="margin-top:20px">Журнал</h2><pre id="log">Запуск…</pre></section>
 </div><footer>VPN Share · локальный веб-интерфейс доступен только на 127.0.0.1 · Без облака и внешнего сервера · MIT</footer></main>
 <script>
@@ -599,7 +639,8 @@ const token='__TOKEN__'; let last=null, loading=false, history=[]; const $=id=>d
 const stages=[['internet','Интернет','Входящий канал','⇩'],['vpn','VPN TUN','Маршруты VPN','◆'],['ics','ICS','Общий доступ','↗'],['hotspot','Wi-Fi','Точка доступа','◉'],['clientObserved','Устройства','Обнаружение','▣'],['clientVpnVerified','VPN клиента','Не проверено','?']];
 function addLog(s){$('log').textContent=new Date().toLocaleTimeString()+' · '+s+'\n'+$('log').textContent.slice(0,4000)}
 async function api(path,body){const opts={headers:{'X-VPN-Share-Token':token}};if(body!==undefined){opts.method='POST';opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body)}const r=await fetch(path,opts);const data=await r.json();if(!r.ok)throw Error(data.error||'HTTP '+r.status);return data}
-function updateSelectors(d){for(const key of ['input','vpn','hotspot']){const el=$(key);const current=el.value||d.selection[key]||'';const candidates=d.adapters.filter(a=>key==='input'?true:key==='vpn'?a.vpnCandidate:a.hotspotCandidate);el.replaceChildren();const empty=document.createElement('option');empty.value='';empty.textContent='— Выберите адаптер —';el.append(empty);for(const a of candidates){const o=document.createElement('option');o.value=a.id;o.textContent=a.name+' · '+a.description+' ['+a.status+']';el.append(o)}el.value=candidates.some(a=>a.id===current)?current:(candidates.some(a=>a.id===d.selection[key])?d.selection[key]:'')}}
+let modeInitialized=false;
+function updateSelectors(d){if(!modeInitialized){$('shareMode').value=d.selection.mode||'wifi';modeInitialized=true}const mode=$('shareMode').value;$('usbHelp').hidden=mode!=='usb';$('outputLabel').textContent=mode==='usb'?'04 · USB Ethernet / RNDIS / NCM — получатель ICS':'04 · Wi-Fi Direct — получатель ICS';for(const key of ['input','vpn','hotspot']){const el=$(key);const current=el.value||d.selection[key]||'';const candidates=d.adapters.filter(a=>key==='input'?true:key==='vpn'?a.vpnCandidate:mode==='usb'?a.usbCandidate:a.hotspotCandidate);el.replaceChildren();const empty=document.createElement('option');empty.value='';empty.textContent='— Выберите адаптер —';el.append(empty);for(const a of candidates){const o=document.createElement('option');o.value=a.id;o.textContent=a.name+' · '+a.description+' ['+a.status+']';el.append(o)}el.value=candidates.some(a=>a.id===current)?current:(candidates.some(a=>a.id===d.selection[key])?d.selection[key]:'')}}
 
 
 const speedModes=[['direct','Без VPN'],['vpn','Через VPN'],['quest','Quest 3 / раздача']];
@@ -706,18 +747,18 @@ function renderIssues(d){
 $('diagnoseNow').onclick=()=>refresh(true);
 function renderSelectionEvidence(d){
  const e=d.vpnEvidence||{}, a=d.selectedVpn;
- const mismatch=$('vpn').value!==String(d.selection.vpn||'')||$('hotspot').value!==String(d.selection.hotspot||'')||$('input').value!==String(d.selection.input||'');
+ const mismatch=$('shareMode').value!==(d.selection.mode||'wifi')||$('vpn').value!==String(d.selection.vpn||'')||$('hotspot').value!==String(d.selection.hotspot||'')||$('input').value!==String(d.selection.input||'');
  const ip=(e.addresses||[]).join(', ')||'нет';
  const routes=(e.prefixes||[]).join(', ')||'нет';
  const roles=(d.icsRoles||[]).map(r=>r.name+' ['+(r.kind===0?'источник':'получатель')+']').join('; ')||'нет';
  $('selectionEvidence').textContent=(mismatch?'Выбор на экране отличается от сохранённого. Нажмите «Сохранить выбор». ':'')+
  'Сохранённый VPN: '+(a?a.name+' / '+a.status+' / ifIndex '+a.ifIndex:'не найден')+
- ' · IPv4: '+ip+' · Маршруты: '+routes+' · ICS: '+roles+
+ ' · IPv4: '+ip+' · Маршруты: '+routes+' · ICS: '+roles+' · IP получателя: '+(d.outputAddress||'нет')+
  (e.xray&&e.linkLocal?' · Xray TUN с link-local IPv4: ручная настройка возможна с предупреждением.':'')+
  (e.error?' · Ошибка Windows: '+e.error:'');
 }
-function render(d){last=d;renderSelectionEvidence(d);renderIssues(d);$('autoRepairStatus').textContent=(d.autoRepair?.enabled?'Включено':'Выключено')+' · '+(d.autoRepair?.note||'');$('clock').textContent='● Обновлено '+d.timestamp;$('awakeStatus').textContent=d.keepAwake?'Включено':'Выключено';$('publicIp').textContent=d.publicIp?.ip||'Не проверен';$('clientPageStatus').textContent=d.clientPage?'Активна':'Выключена';$('clientPageAddress').textContent=d.clientPage||'—';const report=d.clientReport;const age=report?(Date.now()-Date.parse(report.receivedAt))/1000:Infinity;const fresh=age>=0&&age<120;const host=d.publicIp?.ip;$('comparison').textContent=!fresh?'Нет свежего отчёта от Quest 3.':!host?'Quest сообщил IP '+report.ip+'. Сначала проверьте IP ноутбука.':'Ноутбук: '+host+' · Quest: '+report.ip+' · '+(host===report.ip?'IP совпадают. Это НЕ доказательство отсутствия утечек.':'IP отличаются. Проверьте VPN и маршруты.')+' · '+report.time;$('time').textContent=d.timestamp;$('count').textContent=d.observedClientCount+' ≈';const good=['internet','vpn','hotspot','ics','clientObserved'].filter(k=>d.states[k]).length;$('ready').textContent=good+' / 5';$('path').innerHTML=stages.map(([key,title,sub,ico],i)=>{const ok=d.states[key],unknown=key==='clientVpnVerified'||(key==='vpn'&&!ok&&d.vpnEvidence?.up)||(key==='ics'&&!ok&&d.icsUnknown);return '<div class="stage '+(unknown?'unknown':ok?'ok':'bad')+'"><div class="dot">'+ico+'</div><strong>'+title+'</strong><small>'+(unknown?'Не подтверждено':ok?'● '+sub:'○ Нет сигнала')+'</small></div>'}).join('');$('faults').replaceChildren();for(const f of d.faults||[]){const div=document.createElement('div');div.className='alert';div.textContent=f.title+': '+f.action;$('faults').append(div)}$('alerts').replaceChildren();for(const m of d.diagnostics){const div=document.createElement('div');div.className='alert'+(m.startsWith('Local network')?' good':'');div.textContent=m;$('alerts').append(div)}const names=[['internet','Входящий интернет'],['vpn','VPN TUN'],['hotspot','Раздача Wi-Fi Direct']];$('speeds').replaceChildren();for(const [key,title] of names){const x=d.traffic?.[key];const div=document.createElement('div');div.className='metric';const h=document.createElement('b');h.textContent=x?.available?(x.rxMbps.toFixed(2)+' ↓ / '+x.txMbps.toFixed(2)+' ↑'):'—';h.style.fontSize='18px';const sub=document.createElement('span');sub.textContent=title+' · Мбит/с';div.append(h,sub);$('speeds').append(div)}$('clients').textContent=d.clients.length?d.clients.map(c=>c.ip+' · '+c.state).join(' · '):'Устройства пока не обнаружены';renderClients(d);}
-async function refresh(reselect=false){if(loading)return;loading=true;try{const d=await api('/api/status');if(reselect||!last||(!['input','vpn','hotspot'].includes(document.activeElement?.id)&&JSON.stringify(d.adapters)!==JSON.stringify(last.adapters)))updateSelectors(d);render(d);addHistory(d)}catch(e){$('clock').textContent='Ошибка связи';addLog(e.message)}finally{loading=false}}
+function render(d){last=d;renderSelectionEvidence(d);renderIssues(d);$('autoRepairStatus').textContent=(d.autoRepair?.enabled?'Включено':'Выключено')+' · '+(d.autoRepair?.note||'');$('clock').textContent='● Обновлено '+d.timestamp;$('awakeStatus').textContent=d.keepAwake?'Включено':'Выключено';$('publicIp').textContent=d.publicIp?.ip||'Не проверен';$('clientPageStatus').textContent=d.clientPage?'Активна':'Выключена';$('clientPageAddress').textContent=d.clientPage||'—';const report=d.clientReport;const age=report?(Date.now()-Date.parse(report.receivedAt))/1000:Infinity;const fresh=age>=0&&age<120;const host=d.publicIp?.ip;$('comparison').textContent=!fresh?'Нет свежего отчёта от Quest 3.':!host?'Quest сообщил IP '+report.ip+'. Сначала проверьте IP ноутбука.':'Ноутбук: '+host+' · Quest: '+report.ip+' · '+(host===report.ip?'IP совпадают. Это НЕ доказательство отсутствия утечек.':'IP отличаются. Проверьте VPN и маршруты.')+' · '+report.time;$('time').textContent=d.timestamp;$('count').textContent=d.observedClientCount+' ≈';const good=['internet','vpn','hotspot','ics','clientObserved'].filter(k=>d.states[k]).length;$('ready').textContent=good+' / 5';$('path').innerHTML=stages.map(([key,title,sub,ico],i)=>{const ok=d.states[key],usb=key==='hotspot'&&d.selection.mode==='usb',unknown=key==='clientVpnVerified'||(key==='vpn'&&!ok&&d.vpnEvidence?.up)||(key==='ics'&&!ok&&d.icsUnknown);return '<div class="stage '+(unknown?'unknown':ok?'ok':'bad')+'"><div class="dot">'+ico+'</div><strong>'+(usb?'USB-C':title)+'</strong><small>'+(unknown?'Не подтверждено':ok?'● '+(usb?'Проводная сеть':sub):'○ Нет сигнала')+'</small></div>'}).join('');$('faults').replaceChildren();for(const f of d.faults||[]){const div=document.createElement('div');div.className='alert';div.textContent=f.title+': '+f.action;$('faults').append(div)}$('alerts').replaceChildren();for(const m of d.diagnostics){const div=document.createElement('div');div.className='alert'+(m.startsWith('Local network')?' good':'');div.textContent=m;$('alerts').append(div)}const names=[['internet','Входящий интернет'],['vpn','VPN TUN'],['hotspot',d.selection.mode==='usb'?'Раздача USB Ethernet':'Раздача Wi-Fi Direct']];$('speeds').replaceChildren();for(const [key,title] of names){const x=d.traffic?.[key];const div=document.createElement('div');div.className='metric';const h=document.createElement('b');h.textContent=x?.available?(x.rxMbps.toFixed(2)+' ↓ / '+x.txMbps.toFixed(2)+' ↑'):'—';h.style.fontSize='18px';const sub=document.createElement('span');sub.textContent=title+' · Мбит/с';div.append(h,sub);$('speeds').append(div)}$('clients').textContent=d.clients.length?d.clients.map(c=>c.ip+' · '+c.state).join(' · '):'Устройства пока не обнаружены';renderClients(d);}
+async function refresh(reselect=false){if(loading)return;loading=true;try{const d=await api('/api/status');if(reselect||!last||(!['input','vpn','hotspot','shareMode'].includes(document.activeElement?.id)&&JSON.stringify(d.adapters)!==JSON.stringify(last.adapters)))updateSelectors(d);render(d);addHistory(d)}catch(e){$('clock').textContent='Ошибка связи';addLog(e.message)}finally{loading=false}}
 $('refresh').onclick=()=>refresh(true);
 $('autoRepairOn').onclick=async()=>{if(!confirm('Разрешить VPN Share автоматически восстанавливать ICS для выбранных адаптеров? Это может временно прервать раздачу.'))return;try{const d=await api('/api/auto-repair',{enabled:true});addLog(d.message);await refresh()}catch(e){addLog(e.message)}};
 $('autoRepairOff').onclick=async()=>{try{const d=await api('/api/auto-repair',{enabled:false});addLog(d.message);await refresh()}catch(e){addLog(e.message)}};
@@ -728,9 +769,10 @@ $('checkIp').onclick=async()=>{try{const d=await api('/api/public-ip',{});addLog
 $('enableClient').onclick=async()=>{if(!confirm('Открыть только страницу диагностики на IP хот-спота? Доступ к ней могут получить устройства в этой сети.'))return;try{const d=await api('/api/client-start',{});addLog('Адрес для Quest: '+d.url);await refresh()}catch(e){addLog('Страница Quest: '+e.message)}};
 $('disableClient').onclick=async()=>{try{await api('/api/client-stop',{});addLog('Страница Quest выключена');await refresh()}catch(e){addLog(e.message)}};
 
-$('detect').onclick=async()=>{try{const p=await api('/api/suggest');for(const k of ['input','vpn','hotspot']){if(p[k])$(k).value=p[k]}addLog(p.ambiguous.length?'Автопоиск: '+p.ambiguous.join(' '):'Все три интерфейса определены. Проверьте выбор и нажмите «Сохранить выбор».')}catch(e){addLog('Автопоиск: '+e.message)}};
-$('save').onclick=async()=>{try{const data=await api('/api/select',{input:$('input').value,vpn:$('vpn').value,hotspot:$('hotspot').value});addLog(data.message);await refresh()}catch(e){addLog('Ошибка: '+e.message)}};
-$('configure').onclick=async()=>{const result=$('configureResult');const selection={input:$('input').value,vpn:$('vpn').value,hotspot:$('hotspot').value};if(Object.values(selection).some(x=>!x)||new Set(Object.values(selection)).size!==3){result.textContent='ICS: выберите три разных адаптера.';return}if(!confirm('Сохранить текущий выбор и настроить Windows ICS: VPN → Wi-Fi Direct? Существующий общий доступ может быть изменён.')){result.textContent='Настройка отменена.';return}result.textContent='Проверяю интерфейсы…';$('configure').disabled=true;try{await api('/api/select',selection);const status=await api('/api/status');renderSelectionEvidence(status);let allowUnverifiedVpn=false;if(!status.states.vpn){if(!status.vpnEvidence?.ready)throw Error('VPN TUN не готов: '+(status.selectedVpn?.status||'не найден')+'; IPv4: '+(status.vpnEvidence?.addresses||[]).join(', ')+'; '+(status.vpnEvidence?.error||''));if(!confirm('TUN активен, но безопасная автоматическая настройка не подтверждена. Раздача может идти мимо VPN. Продолжить вручную и проверить IP/DNS/IPv6 на клиенте?')){result.textContent='Ручная настройка отменена.';return}allowUnverifiedVpn=true}const data=await api('/api/configure',{allowUnverifiedVpn});result.textContent=data.message;addLog(data.message)}catch(e){result.textContent='ICS: '+e.message;addLog('ICS: '+e.message)}finally{$('configure').disabled=false;await refresh(true)}};
+$('shareMode').onchange=()=>{if(last){$('hotspot').value='';updateSelectors(last);renderSelectionEvidence(last)}};
+$('detect').onclick=async()=>{try{const p=await api('/api/suggest?mode='+encodeURIComponent($('shareMode').value));for(const k of ['input','vpn','hotspot']){if(p[k])$(k).value=p[k]}addLog(p.ambiguous.length?'Автопоиск: '+p.ambiguous.join(' '):'Все три интерфейса определены. Проверьте выбор и нажмите «Сохранить выбор».')}catch(e){addLog('Автопоиск: '+e.message)}};
+$('save').onclick=async()=>{try{const data=await api('/api/select',{input:$('input').value,vpn:$('vpn').value,hotspot:$('hotspot').value,mode:$('shareMode').value});addLog(data.message);await refresh()}catch(e){addLog('Ошибка: '+e.message)}};
+$('configure').onclick=async()=>{const result=$('configureResult');const selection={input:$('input').value,vpn:$('vpn').value,hotspot:$('hotspot').value,mode:$('shareMode').value};if([selection.input,selection.vpn,selection.hotspot].some(x=>!x)||new Set([selection.input,selection.vpn,selection.hotspot]).size!==3){result.textContent='ICS: выберите три разных адаптера.';return}if(!confirm('Сохранить текущий выбор и настроить Windows ICS: VPN → выбранный адаптер? Существующий общий доступ может быть изменён. Для USB сначала выключите мобильный хот-спот.')){result.textContent='Настройка отменена.';return}result.textContent='Проверяю интерфейсы…';$('configure').disabled=true;try{await api('/api/select',selection);const status=await api('/api/status');renderSelectionEvidence(status);let allowUnverifiedVpn=false;if(!status.states.vpn){if(!status.vpnEvidence?.ready)throw Error('VPN TUN не готов: '+(status.selectedVpn?.status||'не найден')+'; IPv4: '+(status.vpnEvidence?.addresses||[]).join(', ')+'; '+(status.vpnEvidence?.error||''));if(!confirm('TUN активен, но безопасная автоматическая настройка не подтверждена. Раздача может идти мимо VPN. Продолжить вручную и проверить IP/DNS/IPv6 на клиенте?')){result.textContent='Ручная настройка отменена.';return}allowUnverifiedVpn=true}const data=await api('/api/configure',{allowUnverifiedVpn});result.textContent=data.message;addLog(data.message)}catch(e){result.textContent='ICS: '+e.message;addLog('ICS: '+e.message)}finally{$('configure').disabled=false;await refresh(true)}};
 $('settings').onclick=async()=>{try{addLog((await api('/api/open-hotspot',{})).message)}catch(e){addLog(e.message)}};
 $('connections').onclick=async()=>{try{addLog((await api('/api/open-connections',{})).message)}catch(e){addLog(e.message)}};
 refresh(true);setInterval(()=>refresh(false),5000);
@@ -799,7 +841,7 @@ try {
         continue
       }
       if ($ctx.Request.HttpMethod -eq 'GET' -and $path -eq '/api/suggest') {
-        Respond $ctx 200 (Json (AutoSuggest @(Adapters))) 'application/json; charset=utf-8'
+        Respond $ctx 200 (Json (AutoSuggest @(Adapters) $(if ($ctx.Request.QueryString['mode']) { [string]$ctx.Request.QueryString['mode'] } else { $script:selection.mode }))) 'application/json; charset=utf-8'
         continue
       }
       if ($ctx.Request.HttpMethod -eq 'GET' -and $path -eq '/api/status') {

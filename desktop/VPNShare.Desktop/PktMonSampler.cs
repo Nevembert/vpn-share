@@ -79,7 +79,7 @@ internal sealed class PktMonSampler
             Guid.TryParse(n.Id, out var id) && id == Guid.Parse(guid));
         var address = nic?.GetIPProperties().UnicastAddresses.FirstOrDefault(a =>
             a.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && a.IPv4Mask != null);
-        if (address == null) throw new InvalidOperationException("Не найдена IPv4-подсеть Wi-Fi Direct.");
+        if (address == null) throw new InvalidOperationException("Не найдена IPv4-подсеть адаптера раздачи.");
         var host = address.Address.GetAddressBytes();
         var mask = address.IPv4Mask.GetAddressBytes();
         Directory.CreateDirectory(_folder);

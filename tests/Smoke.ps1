@@ -34,7 +34,7 @@ Write-Host 'PASS: expected local dashboard and client listener guards present' -
 $match = [regex]::Match($code,'(?s)\$script:html\s*=\s*@''\r?\n(.*?)\r?\n''@')
 if (-not $match.Success) { throw 'Dashboard HTML here-string not found' }
 $html = $match.Groups[1].Value
-foreach ($id in @('path','speeds','speedTests','history','comparison','checkIp','enableClient','disableClient','awakeOn','awakeOff','awakeStatus','clientSelect','clientActivity','diagnoseNow','issueSummary','issueList','autoRepairStatus','autoRepairOn','autoRepairOff')) {
+foreach ($id in @('path','speeds','speedTests','history','comparison','checkIp','enableClient','disableClient','awakeOn','awakeOff','awakeStatus','clientSelect','clientActivity','diagnoseNow','issueSummary','issueList','autoRepairStatus','autoRepairOn','autoRepairOff','shareMode','usbHelp','outputLabel')) {
   if ($html -notmatch ('id="' + [regex]::Escape($id) + '"')) { throw ('Missing dashboard element: ' + $id) }
 }
 foreach ($issueCode in @('NET-101','NET-102','VPN-201','VPN-202','WIFI-301','WIFI-302','ICS-401','CLIENT-501','MON-601','ICS-402')) { if ($code -notmatch $issueCode) { throw ('Missing diagnostic code: ' + $issueCode) } }

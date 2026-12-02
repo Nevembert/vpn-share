@@ -25,7 +25,7 @@ internal sealed class ClientTrafficMonitor : IDisposable
     private byte[]? _subnetMask;
     private string _hostAddress = "";
     private string _state = "waiting";
-    private string _detail = "Ожидание выбора Wi-Fi Direct.";
+    private string _detail = "Ожидание выбора адаптера раздачи.";
     private sealed class Counters
     {
         public long Rx;
