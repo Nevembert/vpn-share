@@ -14,11 +14,13 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>VPNShare</AssemblyName>
     <RootNamespace>VPNShare.Desktop</RootNamespace>
-    <Version>2.0.9</Version>
+    <Version>2.0.10</Version>
+    <ApplicationIcon>VPNShare.ico</ApplicationIcon>
     <PublishTrimmed>false</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" />
+    <EmbeddedResource Include="VPNShare.ico" LogicalName="VPNShare.Desktop.VPNShare.ico" />
     <EmbeddedResource Include="../../VPNShareWeb.ps1" LogicalName="VPNShare.Desktop.VPNShareWeb.ps1" />
   </ItemGroup>
 </Project>

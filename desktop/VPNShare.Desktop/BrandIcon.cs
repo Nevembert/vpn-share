@@ -11,7 +11,22 @@ internal static class BrandIcon
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr handle);
 
-    internal static Icon Create()
+    internal static Icon Create(int size = 32)
+    {
+        try
+        {
+            using var stream = typeof(BrandIcon).Assembly.GetManifestResourceStream("VPNShare.Desktop.VPNShare.ico");
+            if (stream != null)
+            {
+                using var icon = new Icon(stream, size, size);
+                return (Icon)icon.Clone();
+            }
+        }
+        catch (ArgumentException) { }
+        return CreateFallback();
+    }
+
+    private static Icon CreateFallback()
     {
         using var bitmap = new Bitmap(64, 64, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bitmap))

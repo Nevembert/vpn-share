@@ -104,7 +104,7 @@ internal sealed class DashboardForm : Form
         Height = 840;
         MinimumSize = new Size(780, 520);
         StartPosition = FormStartPosition.CenterScreen;
-        Icon = BrandIcon.Create();
+        Icon = BrandIcon.Create(32);
         BackColor = Color.FromArgb(11, 20, 35);
 
         _dataDirectory = Path.Combine(
@@ -159,7 +159,7 @@ internal sealed class DashboardForm : Form
 
         _tray = new NotifyIcon
         {
-            Icon = Icon,
+            Icon = BrandIcon.Create(16),
             Text = "VPN Share — фоновая раздача",
             ContextMenuStrip = menu,
             Visible = true
@@ -167,7 +167,7 @@ internal sealed class DashboardForm : Form
         _tray.DoubleClick += (_, _) => RestoreWindow();
 
         Shown += async (_, _) => await StartBackendAsync();
-        WriteLog("VPN Share desktop started; log: " + _logPath);
+        WriteLog("VPN Share desktop " + Assembly.GetExecutingAssembly().GetName().Version + " started; log: " + _logPath);
         _trafficMonitor = new ClientTrafficMonitor(_dataDirectory, WriteLog);
         _trafficMonitor.Start();
     }
@@ -339,7 +339,7 @@ internal sealed class DashboardForm : Form
         // Never execute a script extracted into the user-writable Desktop or Downloads folder.
         // The launcher runs elevated; ProgramData is used for its private runtime directory.
         var runtime = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            "VPNShare", "DesktopRuntime", "2.0.9");
+            "VPNShare", "DesktopRuntime", "2.0.10");
         Directory.CreateDirectory(runtime);
         var file = Path.Combine(runtime, "VPNShareWeb.ps1");
 
@@ -450,6 +450,7 @@ internal sealed class DashboardForm : Form
         catch (Exception ex)
         {
             WriteLog("[start error] " + ex);
+            StopBackend();
             if (!_closingForReal && !IsDisposed)
             {
                 _tabs.SelectedIndex = 1;
@@ -592,6 +593,7 @@ internal sealed class DashboardForm : Form
         if (!_closingForReal && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
+            _tray.Visible = true;
             Hide();
             if (!_trayHintShown)
             {
@@ -614,7 +616,10 @@ internal sealed class DashboardForm : Form
     {
         if (disposing)
         {
+            var trayIcon = _tray.Icon;
+            _tray.Visible = false;
             _tray.Dispose();
+            trayIcon?.Dispose();
             _lifetime.Dispose();
         }
         base.Dispose(disposing);

@@ -18,6 +18,9 @@ internal sealed class ClientTrafficMonitor : IDisposable
     private Task? _worker;
     private readonly PktMonSampler _pktmon;
     private string _currentGuid = "";
+    private string _lastPktMonError = "";
+    private DateTime _lastPktMonErrorAt = DateTime.MinValue;
+    private DateTime _lastSnapshotErrorAt = DateTime.MinValue;
     private byte[]? _subnetAddress;
     private byte[]? _subnetMask;
     private string _hostAddress = "";
@@ -120,6 +123,7 @@ internal sealed class ClientTrafficMonitor : IDisposable
                 Interlocked.Add(ref counter.TotalRx, totals.rx);
                 Interlocked.Add(ref counter.TotalTx, totals.tx);
             }
+            _lastPktMonError = "";
             _state = "capturing";
             _detail = "Windows PktMon: скорость IPv4 за последние " + elapsed.ToString("F1") +
                 " с; без установки дополнительного ПО.";
@@ -129,9 +133,14 @@ internal sealed class ClientTrafficMonitor : IDisposable
         {
             _state = "error";
             _detail = "PktMon: " + ex.Message;
-            _log("[pktmon] " + ex);
+            if (_lastPktMonError != ex.Message || (DateTime.UtcNow - _lastPktMonErrorAt).TotalSeconds >= 60)
+            {
+                _log("[pktmon] " + ex);
+                _lastPktMonError = ex.Message;
+                _lastPktMonErrorAt = DateTime.UtcNow;
+            }
             WriteSnapshot(1);
-            token.WaitHandle.WaitOne(5000);
+            token.WaitHandle.WaitOne(15000);
         }
     }
 
@@ -312,10 +321,26 @@ internal sealed class ClientTrafficMonitor : IDisposable
             var json = JsonSerializer.Serialize(new Snapshot(_state, _detail, _currentGuid,
                 DateTime.UtcNow, rates));
             var tmp = _output + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, json);
-            File.Move(tmp, _output, true);
+            try
+            {
+                File.WriteAllText(tmp, json);
+                for (int attempt = 0; ; attempt++)
+                {
+                    try { File.Move(tmp, _output, true); break; }
+                    catch (IOException) when (attempt < 4) { Thread.Sleep(50); }
+                    catch (UnauthorizedAccessException) when (attempt < 4) { Thread.Sleep(50); }
+                }
+            }
+            finally { try { File.Delete(tmp); } catch { } }
         }
-        catch (Exception ex) { _log("[capture snapshot] " + ex.Message); }
+        catch (Exception ex)
+        {
+            if ((DateTime.UtcNow - _lastSnapshotErrorAt).TotalSeconds >= 60)
+            {
+                _log("[capture snapshot] " + ex.Message);
+                _lastSnapshotErrorAt = DateTime.UtcNow;
+            }
+        }
     }
 
     public void Dispose()

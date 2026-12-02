@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Text;
+using System.Globalization;
 
 namespace VPNShare.Desktop;
 
@@ -30,12 +31,37 @@ internal sealed class PktMonSampler
         };
         foreach (var arg in args) p.StartInfo.ArgumentList.Add(arg);
         p.Start();
+        using var stdout = new MemoryStream();
+        using var stderr = new MemoryStream();
+        var readOut = p.StandardOutput.BaseStream.CopyToAsync(stdout);
+        var readErr = p.StandardError.BaseStream.CopyToAsync(stderr);
         if (!p.WaitForExit(timeoutMs))
         {
             try { p.Kill(true); } catch { }
             throw new TimeoutException("PktMon command timed out.");
         }
-        return (p.ExitCode, p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd());
+        if (!Task.WaitAll(new[] { readOut, readErr }, timeoutMs)) throw new TimeoutException("PktMon output timed out.");
+        return (p.ExitCode, DecodeOutput(stdout.ToArray()) + DecodeOutput(stderr.ToArray()));
+    }
+    internal static string DecodeOutput(byte[] data)
+    {
+        if (data.Length >= 2 && data[0] == 0xff && data[1] == 0xfe)
+            return Encoding.Unicode.GetString(data, 2, data.Length - 2);
+        try { return new UTF8Encoding(false, true).GetString(data).TrimStart('\uFEFF'); }
+        catch (DecoderFallbackException)
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage).GetString(data);
+        }
+    }
+
+    internal static bool IsExplicitlyIdle(string output)
+    {
+        return output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(x => x.Trim().TrimEnd('.', '!').ToLowerInvariant())
+            .Any(x => x is "packet monitor is not running" or "packet monitor is not active" or
+                "packet monitor not running" or "monitor is not running" or "status: not running" or
+                "монитор пакетов не запущен" or "монитор пакетов не работает" or "монитор пакетов остановлен");
     }
     private (int exit, string output) Run(int timeout, params string[] args) => Run(_exe, args, timeout);
 
@@ -46,11 +72,7 @@ internal sealed class PktMonSampler
         var status = Run(5000, "status");
         if (status.exit != 0) throw new InvalidOperationException("Не удалось проверить состояние PktMon: " + status.output);
         // "Not running" also contains "running"; never mistake an idle session for a busy one.
-        var state = status.output.ToLowerInvariant();
-        var explicitlyIdle = state.Contains("not running") || state.Contains("not active") ||
-            state.Contains("stopped") || state.Contains("не запущен") ||
-            state.Contains("не работает") || state.Contains("остановлен");
-        if (!explicitlyIdle)
+        if (!IsExplicitlyIdle(status.output))
             throw new InvalidOperationException("Невозможно подтвердить, что PktMon свободен. Мониторинг не перехватывает чужую сессию: " + status.output.Trim());
 
         var nic = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n =>
@@ -72,8 +94,8 @@ internal sealed class PktMonSampler
             owned = true;
             token.WaitHandle.WaitOne(TimeSpan.FromSeconds(seconds));
             var stop = Run(10000, "stop");
-            owned = false;
             if (stop.exit != 0) throw new InvalidOperationException("PktMon stop: " + stop.output);
+            owned = false;
             var convert = Run(20000, "etl2pcap", etl, "--out", pcap);
             if (convert.exit != 0) throw new InvalidOperationException("PktMon convert: " + convert.output);
             return ParsePcapNg(pcap, host, mask);
