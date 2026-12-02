@@ -27,6 +27,7 @@ function Log([string]$message) {
 }
 function GuidText($value) { return ([string]$value).Trim('{}').ToLowerInvariant() }
 function Test-UsbNetworkAdapter([string]$description) {
+  if ($description -match 'wireless|Wi[- ]?Fi|802\.11|WLAN') { return $false }
   return [bool]($description -match 'RNDIS|Remote NDIS|USB.*(?:Ethernet|GbE|Gigabit|LAN|Network|NCM)|(?:Ethernet|GbE|Gigabit|LAN|Network|NCM).*USB|CDC[- ]NCM')
 }
 function Test-OutputAdapter($adapter,[string]$mode) {

@@ -13,7 +13,7 @@ case "$1" in start|connect|status|stop) ;; *) usage; exit 2;; esac
 if [[ $1 == status ]]; then
   echo "USB device controllers:"
   ls -1 /sys/class/udc/ 2>/dev/null || true
-  if [[ -d $G && -f $S/owned ]]; then
+  if [[ -d $G ]]; then
     echo "VPN Share gadget: present"
     cat "$G/UDC"
     if [[ -f $F/ifname ]]; then
@@ -79,9 +79,9 @@ if [[ -r /sys/class/udc/$udc/function && -n $(cat "/sys/class/udc/$udc/function"
 fi
 systemctl is-active --quiet NetworkManager || die "NetworkManager is not active."
 mkdir "$S"
+if ! mkdir "$G"; then rmdir "$S"; die "Unable to create own gadget."; fi
 touch "$S/owned"
 trap 'rc=$?; trap - ERR; echo "USB setup failed; attempting cleanup." >&2; cleanup || echo "Cleanup incomplete; run stop again." >&2; exit "$rc"' ERR
-mkdir "$G"
 # Standard Linux Ethernet gadget development identifiers, not a Valve identity.
 echo 0x0525 > "$G/idVendor"
 echo 0xa4a2 > "$G/idProduct"
@@ -111,12 +111,18 @@ echo RNDIS > "$F/os_desc/interface.rndis/compatible_id"
 echo 5162001 > "$F/os_desc/interface.rndis/sub_compatible_id"
 ln -s "$F" "$G/configs/c.1/rndis.usb0"
 ln -s "$G/configs/c.1" "$G/os_desc/c.1"
-iface=$(cat "$F/ifname")
+echo "$udc" > "$G/UDC"
+iface=""
+for attempt in $(seq 1 50); do
+  iface=$(cat "$F/ifname")
+  if [[ -n $iface && -d /sys/class/net/$iface ]] && nmcli -g GENERAL.DEVICE device show "$iface" >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
 [[ -n $iface && -d /sys/class/net/$iface ]] || false
+nmcli device set "$iface" managed yes
 uuid=$(cat /proc/sys/kernel/random/uuid)
 echo "$uuid" > "$S/uuid"
 nmcli connection add save no type ethernet ifname "$iface" con-name "VPN Share USB" connection.uuid "$uuid" connection.autoconnect yes ipv4.method auto ipv4.route-metric 20 ipv6.method disabled
-echo "$udc" > "$G/UDC"
 trap - ERR
 echo "USB Ethernet gadget enabled on $iface. Reconnect USB-C if Windows does not enumerate it."
 echo "On Windows select the RNDIS adapter as ICS destination. Then run: sudo bash VPNShare-DeckUSB.sh connect"

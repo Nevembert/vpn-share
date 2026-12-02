@@ -36,7 +36,7 @@ foreach ($name in @('Test-UsbNetworkAdapter','Test-OutputAdapter','Test-UsbDowns
 foreach ($name in @('Remote NDIS Compatible Device','USB Ethernet/RNDIS Gadget','USB NCM Host Device','Realtek USB GbE Family Controller')) {
   if (-not (Test-UsbNetworkAdapter $name)) { throw ('USB NIC rejected: '+$name) }
 }
-foreach ($name in @('Happ Tunnel','Microsoft Wi-Fi Direct Virtual Adapter','MediaTek Wi-Fi 6 MT7921','Realtek PCIe GbE Family Controller')) {
+foreach ($name in @('Happ Tunnel','Microsoft Wi-Fi Direct Virtual Adapter','MediaTek Wi-Fi 6 MT7921','Realtek PCIe GbE Family Controller','USB Wireless LAN Adapter','USB Wi-Fi Network Adapter')) {
   if (Test-UsbNetworkAdapter $name) { throw ('Non-USB adapter accepted: '+$name) }
 }
 $usb = @{usbCandidate=$true;hotspotCandidate=$false;vpnCandidate=$false;status='Up';ifIndex=42}
